@@ -422,6 +422,7 @@ Group.Get("Tom")
              │         └──► 归自己 / 远程失败？ ──► getLocally() 本地回源查数据库
 ```
 ## peers.go
+peers 含义 8001,8002是完全平等的 既能当服务端给别人提供数据，也可以当客户端要数据
 定义节点选择与通信接口
 用接口做一层抽象 把group和http协议解耦
 ### slove
@@ -449,4 +450,24 @@ res.body是连着底层TCP网络连接的数据流 io.ReadCloser
 var _ PeerGetter = (*httpGetter)(nil)
 ```
 - Go只有真正把*httpGetter传给PeerGetter参数时,才会质检是否合格
-- 
+### update geecache
+- 在group加peers 改造load方法
+- group本身只管本地缓存和查找数据库
+HTTPPool才管一致性哈希节点和发送http请求找别人
+调用RegisterPeers 把HTTPPool挂载到Group 之后
+Group.load() 才能通过 g.peers.PickPeer(key) 去远程节点捞数据。
+
+#### 梳理层级关系
+```
+1.最底层 lru.Cache(链表 + map)  -> cache 加上了锁的单机缓存
+2.中间层调度 Group 外部业务main.go只跟他打交道 gee.Get("Tom")
+3.网络层通信的 HTTPPool
+```
+- 为什么group + peers
+只有Group 知道全局流程 
+当外部调 gee.Get("Tom") 时，大脑（Group）必须做决策：
+先查自己的 mainCache；没查到，决定“是派 peers 去问别的机器，
+还是派 getter 去查本地数据库”。
+如果 Group 里没有 peers，不知道集群里还有其他机器，只能退化成纯单机缓存。
+- 为什么是 Group 引用 HTTPPool，而不是反过来？
+多个 Group 共享同一个 HTTPPool

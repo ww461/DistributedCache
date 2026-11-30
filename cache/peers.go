@@ -1,7 +1,8 @@
 package cache
 
-//根据传入的key选择对应的远程节点
+//节点选择器：根据传入的key选择对应的远程节点
 type PeerPicker interface{
+	//根据传入的key选择对应的远程节点
 	PickPeer(key string) (peer PeerGetter,ok bool)
 }
 

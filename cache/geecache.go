@@ -20,9 +20,9 @@ func (f GetterFunc) Get(key string) ([]byte, error) {
 // 核心调度结构，代表一个缓存命名空间
 type Group struct {
 	name      string
-	getter    Getter //缓存未命中 回源回调
-	mainCache cache  //并发安全本地缓存
-
+	getter    Getter     //缓存未命中 回源回调
+	mainCache cache      //并发安全本地缓存
+	peers     PeerPicker //节点选择器
 }
 
 var (
@@ -54,6 +54,14 @@ func GetGroup(name string) *Group {
 	return g
 }
 
+// 将实现PeerPicker接口的HTTPPool注入Group
+func (g *Group) RegisterPeers(peers PeerPicker) {
+	if g.peers != nil {
+		panic("RegisterPeerPicker called more than once")
+	}
+	g.peers = peers
+}
+
 // 从缓存中获取对应key的值
 func (g *Group) Get(key string) (ByteView, error) {
 	if key == "" {
@@ -71,7 +79,23 @@ func (g *Group) Get(key string) (ByteView, error) {
 
 // load加载数据
 func (g *Group) load(key string) (value ByteView, err error) {
+	if g.peers != nil {
+		if peer, ok := g.peers.PickPeer(key); ok {
+			if value, err := g.getFromPeer(peer, key); err == nil {
+				return value, nil
+			}
+			log.Println("[GeeCache] Failed to get from peer", err)
+		}
+	}
 	return g.getLocally(key)
+}
+
+func (g *Group) getFromPeer(peer PeerGetter, key string) (ByteView, error){
+	bytes,err := peer.Get(g.name,key)
+	if err != nil{
+		return ByteView{},err
+	}
+	return ByteView{b:bytes},nil
 }
 
 // 从本地回源
@@ -81,10 +105,10 @@ func (g *Group) getLocally(key string) (ByteView, error) {
 		return ByteView{}, err
 	}
 	value := ByteView{b: cloneBytes(bytes)}
-	g.populateCache(key,value)
-	return value,nil
+	g.populateCache(key, value)
+	return value, nil
 }
 
-func (g *Group) populateCache(key string,value ByteView){
-	g.mainCache.add(key,value)
+func (g *Group) populateCache(key string, value ByteView) {
+	g.mainCache.add(key, value)
 }
