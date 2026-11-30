@@ -2,18 +2,32 @@
 package cache
 
 import (
+	"DistributedCache/cache/consistenthash"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
+	"sync"
 )
 
-const defaultBasePath = "/_geecache"
+const (
+	defaultBasePath = "/_geecache"
+	defaultReplicas = 50 //默认机器的虚拟节点个数
+)
+
+type httpGetter struct {
+	baseURL string // 目标节点的基地址，例如 "http://localhost:8002/_geecache/"
+}
 
 // 承载节点间HTTP通信的核心服务
 type HTTPPool struct {
-	self     string //自己的地址
-	basePath string //节点通信的前缀 _/geecache
+	self        string     //自己的地址
+	basePath    string     //节点通信的前缀 _/geecache
+	mu          sync.Mutex //保护peers和getter的并发安全
+	peers       *consistenthash.Map
+	httpGetters map[string]*httpGetter //节点地址->客户端
 }
 
 // 初始化服务池
@@ -55,13 +69,78 @@ func (p *HTTPPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	//group.Get(key) 捞取数据
-	view,err := group.Get(key)
-	if err != nil{
-		http.Error(w,err.Error(),http.StatusInternalServerError)
+	view, err := group.Get(key)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	//将缓存字节数据写入响应体返回
-	w.Header().Set("Content-Type","application/octet-stream")
+	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Write(view.ByteSlice())
 }
+
+// Set实例化一致性哈希算法，将节点添加到环
+//传进机器地址
+func (p *HTTPPool) Set(peers ...string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	//创建哈希环
+	p.peers = consistenthash.New(defaultReplicas, nil)
+
+	//添加all节点
+	p.peers.Add(peers...)
+
+	//创建节点对客户端的map
+	p.httpGetters = make(map[string]*httpGetter, len(peers))
+
+	//为每一个peer生成一个客户端地址
+	for _, peer := range peers {
+		p.httpGetters[peer] = &httpGetter{baseURL: peer + p.basePath}
+	}
+}
+
+// 通过一致性哈希选择节点，返回客户端
+func (p *HTTPPool) PickPeer(key string) (PeerGetter, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	//如果选出节点不为空且不是当前节点自己,去对应客户端远程拉取
+	if peer := p.peers.Get(key); peer != "" && peer != p.self {
+		p.Log("Pick peer %s", peer)
+		return p.httpGetters[peer], true
+	}
+	return nil, false
+}
+
+// 确保*HTTPPool实现了PeerPicker接口
+var _ PeerPicker = (*HTTPPool)(nil)
+
+// Get实现PeerGetter接口:发送Get请求获取缓存字节流
+func (h *httpGetter) Get(group string, key string) ([]byte, error) {
+	//对参数进行URL编码,防止key中含有特殊字符导致解析错误
+	u := fmt.Sprintf("%v%v/%v", h.baseURL, url.QueryEscape(group), url.QueryEscape(key))
+
+	res, err := http.Get(u)
+	if err != nil {
+		return nil, err
+	}
+
+	//无res不执行
+	defer res.Body.Close()
+
+	if res.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("server returned:%v", res.Status)
+	}
+
+	bytes, err := io.ReadAll(res.Body)
+	if err != nil {
+		return nil, fmt.Errorf("reading response body: %v", err)
+	}
+	return bytes, nil
+
+}
+
+//确保*httpGetter 完整实现Getter接口
+var _ PeerGetter = (*httpGetter)(nil)
