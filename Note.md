@@ -471,3 +471,51 @@ Group.load() 才能通过 g.peers.PickPeer(key) 去远程节点捞数据。
 如果 Group 里没有 peers，不知道集群里还有其他机器，只能退化成纯单机缓存。
 - 为什么是 Group 引用 HTTPPool，而不是反过来？
 多个 Group 共享同一个 HTTPPool
+
+# Day6 Singleflight 防止缓存击穿
+- 缓存击穿
+```
+10000个请求同时涌入，向远程节点发送请求，或者直接打向数据库
+数据库被打死，缓存击穿
+```
+## slove - Singleflight单飞模式
+核心思想像拼团 /派代表
+当针对一个key的10000个并发请求同时到达
+只放一个请求取拉取/查询
+剩下的等待，然后把第一个拿到的共享给其他等待，撤销登记表
+后端只承受1次查询压力
+
+### 概念必背
+缓存雪崩 大量的key同时失效/缓存机器整体宕机 - 一致性哈希、过期时间加随机值
+缓存击穿 一个热点key失效瞬间，海量并发打向数据库 Singleflight
+缓存穿透 查数据库不存在的数据 缓存存不住，每次都穿透到数据库 缓存空值、布隆过滤器
+
+## singleflight.go
+核心工具 sync.WaitGroup
+wg.Add(1)登记一个请求
+wg.Wait()其他重复请求阻塞，直到计数器归零
+wg.Done()拿到结果调用它，唤醒所有wait
+
+- Group 和之前的有什么区别
+只临时记录“此时此刻正在执行中的请求 m”，请求一结束立刻 delete
+这个是通用的并发请求去重工具
+不存任何业务缓存
+
+- 区分 mu.lock 和 c.wg.wait
+```
+map[string]*call 对应正在去总仓库调取信息的登记表
+g.mu互斥锁 是关于所有信息查询的锁
+c.wg 某款商品的
+
+- Do里的wg
+```
+c 不是请求本身，只是一块存在g.m[key]里的结构体内存
+有两个并发调用Do
+1进Do 查g.m['Tom']不在 不进if
+创建c 执行c.wg.add(1) c.wg = 1
+把c的地址放进map  后解锁 执行fn
+2拿到了c地址 执行wait 等1.fn结束 2也能拿到c.val
+```
+
+## update geecache.go
+将singleflight接入Group
