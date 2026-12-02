@@ -519,3 +519,13 @@ c 不是请求本身，只是一块存在g.m[key]里的结构体内存
 
 ## update geecache.go
 将singleflight接入Group
+
+# Day7 Protobuf 通信协议优化
+给节点之间http通信换上Protobuf二进制快递盒
+## slove
+## cachepb.proto
+协议文件
+机器之间的通信合同
+规定请求和响应里面分别有什么字段
+## cachepb.pb.go
+.proto文件本身不能被go运行 需要编译器protoc 翻译成 cachepb.pb.go

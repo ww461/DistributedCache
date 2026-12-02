@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package cachepb;
+
+//指定生成的go代码所属的包的路径
+option go_package = 
+"DistributedCache/cache/cachepb";
+
+//请求体：包含查询的哪个分组和哪个键
+message Request{
+    string group = 1;
+    string key = 2;
+}
+
+//响应体 包含返回的二进制缓存值 Value
+message Response{
+    bytes value = 1;
+}

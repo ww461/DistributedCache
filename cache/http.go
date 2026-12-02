@@ -2,6 +2,7 @@
 package cache
 
 import (
+	pb "DistributedCache/cache/cachepb" 
 	"DistributedCache/cache/consistenthash"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"google.golang.org/protobuf/proto" 
 )
 
 const (
@@ -75,13 +77,20 @@ func (p *HTTPPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	//用proto.Marshal将数据打包成Protobuf二进制流再返回
+	body,err := proto.Marshal(&pb.Response{Value: view.ByteSlice()})
+	if err != nil{
+		http.Error(w,err.Error(),http.StatusInternalServerError)
+		return
+	}
+
 	//将缓存字节数据写入响应体返回
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Write(view.ByteSlice())
+	w.Write(body)
 }
 
 // Set实例化一致性哈希算法，将节点添加到环
-//传进机器地址
+// 传进机器地址
 func (p *HTTPPool) Set(peers ...string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -118,29 +127,35 @@ func (p *HTTPPool) PickPeer(key string) (PeerGetter, bool) {
 var _ PeerPicker = (*HTTPPool)(nil)
 
 // Get实现PeerGetter接口:发送Get请求获取缓存字节流
-func (h *httpGetter) Get(group string, key string) ([]byte, error) {
+//接收...，并用proto.Unmarshal解码响应
+func (h *httpGetter) Get(in *pb.Request,out *pb.Response) error {
 	//对参数进行URL编码,防止key中含有特殊字符导致解析错误
-	u := fmt.Sprintf("%v%v/%v", h.baseURL, url.QueryEscape(group), url.QueryEscape(key))
+	u := fmt.Sprintf("%v%v/%v", h.baseURL, url.QueryEscape(in.GetGroup()), url.QueryEscape(in.GetKey()))
 
 	res, err := http.Get(u)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	//无res不执行
 	defer res.Body.Close()
 
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("server returned:%v", res.Status)
+		return fmt.Errorf("server returned:%v", res.Status)
 	}
 
 	bytes, err := io.ReadAll(res.Body)
 	if err != nil {
-		return nil, fmt.Errorf("reading response body: %v", err)
+		return fmt.Errorf("reading response body: %v", err)
 	}
-	return bytes, nil
+
+	//将收到的二进制字节流还原回 out (*pb.Response) 结构体
+	if err = proto.Unmarshal(bytes,out);err!= nil{
+		return fmt.Errorf("decoding response body: %v", err)
+	}
+	return nil
 
 }
 
-//确保*httpGetter 完整实现Getter接口
+// 确保*httpGetter 完整实现Getter接口
 var _ PeerGetter = (*httpGetter)(nil)
