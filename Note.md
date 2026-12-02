@@ -399,16 +399,23 @@ func (f GetterFunc) Get(key string) ([]byte, error) {
   之前服务器的 27 变成僵尸数据，自动被 LRU 淘汰
   ```
 
-# Day5 分布式节点通信
-将前面零件串联成一台真正的分布式集群
-4个独立模块
-LRU + Group 单机内存缓存
-HTTP服务端 接听请求
-一致性哈希 算key归哪台机器
-## slove
-HTTPPool之间接收请求,要主动发出请求询问其他节点拉数据
-Group不知道怎么找其他节点
-```
+---
+
+# Day 5 - 分布式节点通信
+
+将前面零件串联成一台真正的分布式集群。
+
+- **4 个独立模块**：
+  - `LRU + Group`：单机内存缓存
+  - `HTTP 服务端`：接听请求
+  - `一致性哈希`：算 key 归哪台机器
+
+## solve
+
+- `HTTPPool` 之间接收请求，要主动发出请求询问其他节点拉数据。
+- `Group` 不知道怎么找其他节点。
+
+```text
 Group.Get("Tom")
     │
     ├──► 本地缓存命中？ ──(是)──► 直接返回
@@ -421,111 +428,126 @@ Group.Get("Tom")
              │         │
              │         └──► 归自己 / 远程失败？ ──► getLocally() 本地回源查数据库
 ```
-## peers.go
-peers 含义 8001,8002是完全平等的 既能当服务端给别人提供数据，也可以当客户端要数据
-定义节点选择与通信接口
-用接口做一层抽象 把group和http协议解耦
-### slove
-解耦 “中间协议合同”
-geecache.go的Group 不直接写死依赖*HTTPPool升级gRPC / 自定义TCP协议 就要把Group核心代码重写
-有peers.go后，只认接口，实现两个接口就能存进缓存系统
 
-Group.load(key)向其他机器要数据
-PeerPicker 选人 根据key决定哪台机器
-PeerGetter 拿到客户端后跨网络发请求把数据拉回来,项目里httpGetter实现，内部发HTTP-GET
+## peers.go
+
+- `peers` 含义：`8001`、`8002` 是完全平等的，既能当服务端给别人提供数据，也可以当客户端要数据。
+- 定义节点选择与通信接口，用接口做一层抽象，把 `Group` 和 HTTP 协议解耦。
+
+### solve
+
+- 解耦“中间协议合同”：
+  - `geecache.go` 的 `Group` 不直接写死依赖 `*HTTPPool`，如果以后升级 gRPC / 自定义 TCP 协议，就要把 `Group` 核心代码重写。
+  - 有 `peers.go` 后，只认接口，实现两个接口就能接进缓存系统。
+- `Group.load(key)` 向其他机器要数据：
+  - `PeerPicker` 选人：根据 `key` 决定哪台机器。
+  - `PeerGetter` 拿到客户端后跨网络发请求把数据拉回来，项目里 `httpGetter` 实现，内部发 HTTP GET。
 
 ## update http.go
-- httpGetter 结构体 向其他节点发请求
-- Set 把集群所有节点注册到一致性哈希环
-- PickPeer 决定key属于哪个节点
-httpGetters 是一个哈希表 节点地址->http客户端
-peer 远程节点的根地址
 
-- 为什么要执行defer body.close()
-res.body是连着底层TCP网络连接的数据流 io.ReadCloser
-不关，连接和系统文件句柄会一直占着不放,高并发请求一多，发生连接泄漏/内存泄漏，把服务器端口/文件描述符耗尽
--
-```
-//确保*httpGetter 完整实现Getter接口
-var _ PeerGetter = (*httpGetter)(nil)
-```
-- Go只有真正把*httpGetter传给PeerGetter参数时,才会质检是否合格
+- `httpGetter` 结构体：向其他节点发请求。
+- `Set`：把集群所有节点注册到一致性哈希环。
+- `PickPeer`：决定 `key` 属于哪个节点。
+  - `httpGetters` 是一个哈希表：`节点地址 -> http 客户端`。
+  - `peer`：远程节点的根地址。
+
+- **为什么要执行 `defer res.Body.Close()`？**  
+  `res.Body` 是连着底层 TCP 网络连接的数据流 `io.ReadCloser`。  
+  不关，连接和系统文件句柄会一直占着不放，高并发请求一多，发生连接泄漏 / 内存泄漏，把服务器端口 / 文件描述符耗尽。
+
+- **编译期接口检查**：
+  ```go
+  // 确保 *httpGetter 完整实现 PeerGetter 接口
+  var _ PeerGetter = (*httpGetter)(nil)
+  ```
+  Go 只有真正把 `*httpGetter` 传给 `PeerGetter` 参数时，才会质检是否合格。
+
 ### update geecache
-- 在group加peers 改造load方法
-- group本身只管本地缓存和查找数据库
-HTTPPool才管一致性哈希节点和发送http请求找别人
-调用RegisterPeers 把HTTPPool挂载到Group 之后
-Group.load() 才能通过 g.peers.PickPeer(key) 去远程节点捞数据。
+
+- 在 `Group` 加 `peers`，改造 `load` 方法。
+- `Group` 本身只管本地缓存和查找数据库；`HTTPPool` 才管一致性哈希节点和发送 HTTP 请求找别人。
+- 调用 `RegisterPeers` 把 `HTTPPool` 挂载到 `Group` 之后，`Group.load()` 才能通过 `g.peers.PickPeer(key)` 去远程节点捞数据。
 
 #### 梳理层级关系
+```text
+1. 最底层 lru.Cache (链表 + map) -> cache 加上了锁的单机缓存
+2. 中间层调度 Group，外部业务 main.go 只跟他打交道 gee.Get("Tom")
+3. 网络层通信的 HTTPPool
 ```
-1.最底层 lru.Cache(链表 + map)  -> cache 加上了锁的单机缓存
-2.中间层调度 Group 外部业务main.go只跟他打交道 gee.Get("Tom")
-3.网络层通信的 HTTPPool
-```
-- 为什么group + peers
-只有Group 知道全局流程 
-当外部调 gee.Get("Tom") 时，大脑（Group）必须做决策：
-先查自己的 mainCache；没查到，决定“是派 peers 去问别的机器，
-还是派 getter 去查本地数据库”。
-如果 Group 里没有 peers，不知道集群里还有其他机器，只能退化成纯单机缓存。
-- 为什么是 Group 引用 HTTPPool，而不是反过来？
-多个 Group 共享同一个 HTTPPool
 
-# Day6 Singleflight 防止缓存击穿
-- 缓存击穿
-```
-10000个请求同时涌入，向远程节点发送请求，或者直接打向数据库
-数据库被打死，缓存击穿
-```
-## slove - Singleflight单飞模式
-核心思想像拼团 /派代表
-当针对一个key的10000个并发请求同时到达
-只放一个请求取拉取/查询
-剩下的等待，然后把第一个拿到的共享给其他等待，撤销登记表
-后端只承受1次查询压力
+- **为什么 `Group` + `peers`？**  
+  只有 `Group` 知道全局流程。  
+  当外部调 `gee.Get("Tom")` 时，大脑（`Group`）必须做决策：先查自己的 `mainCache`；没查到，决定“是派 `peers` 去问别的机器，还是派 `getter` 去查本地数据库”。  
+  如果 `Group` 里没有 `peers`，不知道集群里还有其他机器，只能退化成纯单机缓存。
+- **为什么是 `Group` 引用 `HTTPPool`，而不是反过来？**  
+  多个 `Group` 共享同一个 `HTTPPool`。
+
+---
+
+# Day 6 - Singleflight 防止缓存击穿
+
+- **缓存击穿**：
+  ```text
+  10000 个请求同时涌入，向远程节点发送请求，或者直接打向数据库
+  数据库被打死，缓存击穿
+  ```
+
+## solve - Singleflight 单飞模式
+
+核心思想像拼团 / 派代表：
+- 当针对一个 `key` 的 10000 个并发请求同时到达，只放一个请求去拉取 / 查询。
+- 剩下的等待，然后把第一个拿到的共享给其他等待，撤销登记表。
+- 后端只承受 1 次查询压力。
 
 ### 概念必背
-缓存雪崩 大量的key同时失效/缓存机器整体宕机 - 一致性哈希、过期时间加随机值
-缓存击穿 一个热点key失效瞬间，海量并发打向数据库 Singleflight
-缓存穿透 查数据库不存在的数据 缓存存不住，每次都穿透到数据库 缓存空值、布隆过滤器
+- **缓存雪崩**：大量的 key 同时失效 / 缓存机器整体宕机 -> 一致性哈希、过期时间加随机值
+- **缓存击穿**：一个热点 key 失效瞬间，海量并发打向数据库 -> Singleflight
+- **缓存穿透**：查数据库不存在的数据，缓存存不住，每次都穿透到数据库 -> 缓存空值、布隆过滤器
 
 ## singleflight.go
-核心工具 sync.WaitGroup
-wg.Add(1)登记一个请求
-wg.Wait()其他重复请求阻塞，直到计数器归零
-wg.Done()拿到结果调用它，唤醒所有wait
 
-- Group 和之前的有什么区别
-只临时记录“此时此刻正在执行中的请求 m”，请求一结束立刻 delete
-这个是通用的并发请求去重工具
-不存任何业务缓存
+- **核心工具 `sync.WaitGroup`**：
+  - `wg.Add(1)`：登记一个请求
+  - `wg.Wait()`：其他重复请求阻塞，直到计数器归零
+  - `wg.Done()`：拿到结果调用它，唤醒所有 wait
 
-- 区分 mu.lock 和 c.wg.wait
-```
-map[string]*call 对应正在去总仓库调取信息的登记表
-g.mu互斥锁 是关于所有信息查询的锁
-c.wg 某款商品的
+- **`Group` 和之前的有什么区别？**  
+  只临时记录“此时此刻正在执行中的请求 `m`”，请求一结束立刻 `delete`。  
+  这个是通用的并发请求去重工具，不存任何业务缓存。
 
-- Do里的wg
-```
-c 不是请求本身，只是一块存在g.m[key]里的结构体内存
-有两个并发调用Do
-1进Do 查g.m['Tom']不在 不进if
-创建c 执行c.wg.add(1) c.wg = 1
-把c的地址放进map  后解锁 执行fn
-2拿到了c地址 执行wait 等1.fn结束 2也能拿到c.val
-```
+- **区分 `mu.Lock` 和 `c.wg.Wait`**：
+  ```text
+  map[string]*call 对应正在去总仓库调取信息的登记表
+  g.mu 互斥锁是关于所有信息查询的锁
+  c.wg 是某款商品的
+  ```
+
+- **`Do` 里的 `wg`**：
+  ```text
+  c 不是请求本身，只是一块存在 g.m[key] 里的结构体内存
+  有两个并发调用 Do：
+  1 进 Do，查 g.m['Tom'] 不在，不进 if
+  创建 c，执行 c.wg.Add(1)，c.wg = 1
+  把 c 的地址放进 map，后解锁，执行 fn
+  2 拿到了 c 地址，执行 wait，等 1.fn 结束，2 也能拿到 c.val
+  ```
 
 ## update geecache.go
-将singleflight接入Group
 
-# Day7 Protobuf 通信协议优化
-给节点之间http通信换上Protobuf二进制快递盒
-## slove
+将 `singleflight` 接入 `Group`。
+
+---
+
+# Day 7 - Protobuf 通信协议优化
+
+给节点之间 HTTP 通信换上 Protobuf 二进制快递盒。
+
+## solve
+
 ## cachepb.proto
-协议文件
-机器之间的通信合同
-规定请求和响应里面分别有什么字段
+
+协议文件，机器之间的通信合同，规定请求和响应里面分别有什么字段。
+
 ## cachepb.pb.go
-.proto文件本身不能被go运行 需要编译器protoc 翻译成 cachepb.pb.go
+
+`.proto` 文件本身不能被 Go 运行，需要编译器 `protoc` 翻译成 `cachepb.pb.go`。
